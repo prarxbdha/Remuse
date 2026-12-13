@@ -11,8 +11,8 @@ android {
         applicationId = "com.remuse.app"
         minSdk = 23 // Android 6.0, the lowest that current Compose supports
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = 2
+        versionName = "0.2"
     }
 
     buildTypes {

@@ -1,13 +1,13 @@
 package com.remuse.app
 
+import android.view.HapticFeedbackConstants
+import android.view.View
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -32,6 +32,7 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -52,6 +53,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
@@ -68,9 +70,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlin.math.abs
 import kotlin.math.sin
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 private const val CROSSFADE_MS = 900
+
+/** How far the cover must be dragged to change song, as a share of the screen's shorter side. */
+private const val SKIP_THRESHOLD = 0.6f
 private const val MENU_TIMEOUT_MS = 5000L
 private const val VOLUME_TIMEOUT_MS = 1200L
 private const val DRIFT_INTERVAL_MS = 60_000L
@@ -87,7 +91,8 @@ fun NowPlayingScreen(
     var volume by remember { mutableFloatStateOf(0f) }
     var volumeVisible by remember { mutableStateOf(false) }
     var volumeTouches by remember { mutableIntStateOf(0) }
-    val pull = remember { Animatable(0f) }
+    val deck = remember { SwipeDeck(repository.nowPlaying) }
+    val view = LocalView.current
     val scope = rememberCoroutineScope()
 
     BackHandler(enabled = menuOpen) { menuOpen = false }
@@ -109,32 +114,26 @@ fun NowPlayingScreen(
             .pointerInput(Unit) {
                 detectTapGestures(
                     onDoubleTap = { repository.togglePlayPause() },
-                    onLongPress = { menuOpen = true },
+                    onLongPress = {
+                        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                        menuOpen = true
+                    },
                 )
             }
             .pointerInput(Unit) {
-                val skipDistance = 72.dp.toPx()
-                var total = Offset.Zero
                 var horizontal: Boolean? = null
+                var total = Offset.Zero
                 var startVolume: Float? = null
-                fun settle() {
-                    scope.launch {
-                        pull.animateTo(0f, spring(stiffness = Spring.StiffnessMediumLow))
-                    }
-                }
+                var ignore = false
                 detectDragGestures(
                     onDragStart = {
-                        total = Offset.Zero
                         horizontal = null
+                        total = Offset.Zero
                         startVolume = repository.volume()
+                        ignore = false
                     },
-                    onDragCancel = { settle() },
-                    onDragEnd = {
-                        if (horizontal == true && abs(total.x) > skipDistance) {
-                            if (total.x < 0) repository.next() else repository.previous()
-                        }
-                        settle()
-                    },
+                    onDragCancel = { if (horizontal == true && !ignore) deck.release(scope) },
+                    onDragEnd = { if (horizontal == true && !ignore) deck.release(scope) },
                 ) { change, amount ->
                     change.consume()
                     total += amount
@@ -142,7 +141,13 @@ fun NowPlayingScreen(
                     val sideways = horizontal
                         ?: (abs(total.x) > abs(total.y)).also { horizontal = it }
                     if (sideways) {
-                        scope.launch { pull.snapTo(total.x * 0.4f) }
+                        if (ignore) return@detectDragGestures
+                        val threshold = minOf(size.width, size.height) * SKIP_THRESHOLD
+                        val skipped = deck.drag(
+                            scope, amount.x, threshold, size.width.toFloat(), nowPlaying,
+                        ) { forward -> if (forward) repository.next() else repository.previous() }
+                        // One swipe changes one song, however far the finger goes on.
+                        if (skipped) ignore = true
                     } else {
                         startVolume?.let { start ->
                             volume = (start - total.y / (size.height * 0.7f)).coerceIn(0f, 1f)
@@ -167,7 +172,7 @@ fun NowPlayingScreen(
     ) {
         Backdrop(nowPlaying?.artwork)
 
-        val playing = nowPlaying
+        val playing = deck.leaving ?: nowPlaying
         if (playing == null) {
             if (!menuOpen) Idle()
         } else {
@@ -177,7 +182,8 @@ fun NowPlayingScreen(
                 drift = settings.burnInDrift,
                 coverSize = min(maxWidth * 0.8f, maxHeight * 0.6f),
                 titleLines = if (maxHeight > maxWidth) 2 else 1,
-                pull = { pull.value },
+                pull = { deck.offset },
+                page = deck.page,
             )
         }
 
@@ -192,12 +198,16 @@ fun NowPlayingScreen(
             Menu(
                 playing = nowPlaying,
                 onDismiss = { menuOpen = false },
-                onShuffle = { repository.toggleShuffle(); menuTouches++ },
-                onRepeat = { repository.cycleRepeat(); menuTouches++ },
-                onSettings = { menuOpen = false; onOpenSettings() },
+                onShuffle = { view.tapFeedback(); repository.toggleShuffle(); menuTouches++ },
+                onRepeat = { view.tapFeedback(); repository.cycleRepeat(); menuTouches++ },
+                onSettings = { view.tapFeedback(); menuOpen = false; onOpenSettings() },
             )
         }
     }
+}
+
+private fun View.tapFeedback() {
+    performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
 }
 
 private fun accessible(label: String, action: () -> Unit) =
@@ -242,6 +252,7 @@ private fun Song(
     coverSize: Dp,
     titleLines: Int,
     pull: () -> Float,
+    page: Int,
 ) {
     val offset = rememberDrift(drift)
     val scale by animateFloatAsState(
@@ -257,59 +268,67 @@ private fun Song(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
-        Crossfade(
-            targetState = playing.artwork,
-            animationSpec = tween(CROSSFADE_MS),
-            modifier = Modifier
-                .size(coverSize)
-                .graphicsLayer {
-                    translationX = pull()
-                    scaleX = scale
-                    scaleY = scale
+        // A new page shows its song at once. Within a page, changes fade.
+        key(page) {
+            Crossfade(
+                targetState = playing.artwork,
+                animationSpec = tween(CROSSFADE_MS),
+                modifier = Modifier
+                    .size(coverSize)
+                    .graphicsLayer {
+                        translationX = pull()
+                        scaleX = scale
+                        scaleY = scale
+                    }
+                    .clip(RoundedCornerShape(10.dp)),
+                label = "cover",
+            ) { art ->
+                if (art != null) {
+                    Image(
+                        bitmap = remember(art) { art.cover.asImageBitmap() },
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    Box(Modifier.fillMaxSize().background(Color.White.copy(alpha = 0.08f)))
                 }
-                .clip(RoundedCornerShape(10.dp)),
-            label = "cover",
-        ) { art ->
-            if (art != null) {
-                Image(
-                    bitmap = remember(art) { art.cover.asImageBitmap() },
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            } else {
-                Box(Modifier.fillMaxSize().background(Color.White.copy(alpha = 0.08f)))
             }
-        }
-        Spacer(Modifier.height(24.dp))
-        Crossfade(playing.track, animationSpec = tween(CROSSFADE_MS), label = "text") { track ->
-            Column(
-                Modifier.fillMaxWidth().padding(horizontal = 32.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                BasicText(
-                    track.title,
-                    style = TextStyle(
-                        color = Color.White,
-                        fontSize = 22.sp,
-                        lineHeight = 27.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        textAlign = TextAlign.Center,
-                    ),
-                    maxLines = titleLines,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Spacer(Modifier.height(4.dp))
-                BasicText(
-                    track.artist,
-                    style = TextStyle(
-                        color = Color.White.copy(alpha = 0.72f),
-                        fontSize = 16.sp,
-                        textAlign = TextAlign.Center,
-                    ),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            Spacer(Modifier.height(24.dp))
+            Crossfade(
+                targetState = playing.track,
+                animationSpec = tween(CROSSFADE_MS),
+                modifier = Modifier.graphicsLayer { translationX = pull() },
+                label = "text",
+            ) { track ->
+                Column(
+                    Modifier.fillMaxWidth().padding(horizontal = 32.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    BasicText(
+                        track.title,
+                        style = TextStyle(
+                            color = Color.White,
+                            fontSize = 22.sp,
+                            lineHeight = 27.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            textAlign = TextAlign.Center,
+                        ),
+                        maxLines = titleLines,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    BasicText(
+                        track.artist,
+                        style = TextStyle(
+                            color = Color.White.copy(alpha = 0.72f),
+                            fontSize = 16.sp,
+                            textAlign = TextAlign.Center,
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
         if (showProgress && playing.track.durationMs > 0) {

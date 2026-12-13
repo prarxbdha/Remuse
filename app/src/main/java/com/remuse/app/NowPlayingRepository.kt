@@ -60,6 +60,8 @@ data class NowPlaying(
     val playback: Playback,
     val shuffle: ModeControl,
     val repeat: ModeControl,
+    /** True while [artwork] is still the last song's, because the new cover has not arrived. */
+    val artworkPending: Boolean = false,
 )
 
 /** Follows whichever app is playing and sends commands to it. Use from the main thread. */
@@ -158,8 +160,9 @@ class NowPlayingRepository private constructor(private val context: Context) {
                         ?.let { ArtworkLoader.prepare(it, previous) }
                 }.getOrNull()
             }
-            publish(session, track, artwork ?: previous)
-            if (artwork == null && previous != null) {
+            val pending = artwork == null && previous != null
+            publish(session, track, artwork ?: previous, pending)
+            if (pending) {
                 // Covers often follow the title by a moment. Hold the old one to avoid a flash.
                 delay(ART_GRACE_MS)
                 publish(session, track, null)
@@ -167,13 +170,19 @@ class NowPlayingRepository private constructor(private val context: Context) {
         }
     }
 
-    private fun publish(session: Session, track: Track, artwork: Artwork?) {
+    private fun publish(
+        session: Session,
+        track: Track,
+        artwork: Artwork?,
+        artworkPending: Boolean = false,
+    ) {
         state.value = NowPlaying(
             track = track,
             artwork = artwork,
             playback = session.playback(),
             shuffle = session.shuffleControl(),
             repeat = session.repeatControl(),
+            artworkPending = artworkPending,
         )
     }
 
